@@ -940,7 +940,7 @@ async def trigger_refresh(request: Request) -> Response:
 
 
 class _OptionalBearerAuthMiddleware:
-    """Protects /sse and /messages/ when MCP_AUTH_TOKEN is set, keeping /health and / public."""
+    """Protects /mcp, /sse, and /messages/ when MCP_AUTH_TOKEN is set; keeps /health and / public."""
 
     def __init__(self, app, token: str):
         self.app = app
@@ -949,7 +949,7 @@ class _OptionalBearerAuthMiddleware:
     async def __call__(self, scope, receive, send):
         if scope["type"] == "http":
             path = scope.get("path", "")
-            if path.startswith("/sse") or path.startswith("/messages"):
+            if path.startswith("/sse") or path.startswith("/messages") or path.startswith("/mcp"):
                 headers = {k.decode().lower(): v.decode() for k, v in scope.get("headers", [])}
                 auth_hdr = headers.get("authorization", "")
                 supplied = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else ""
@@ -961,23 +961,44 @@ class _OptionalBearerAuthMiddleware:
 
 
 def build_sse_app(host: str = "0.0.0.0"):
-    """Builds the Starlette SSE ASGI app (with /health, /refresh, and optional Bearer auth)."""
+    """
+    Builds the Starlette ASGI app exposing:
+    - Streamable HTTP at /mcp (modern MCP spec — required by Antigravity)
+    - Legacy HTTP+SSE at /sse + /messages/ (backward compatible)
+    - Custom routes: GET/HEAD /, GET/HEAD /health, POST /refresh
+    - Optional Bearer auth when MCP_AUTH_TOKEN is set
+    """
     cfg = _runtime_config()
-    app = mcp.sse_app(host=host)
+    if hasattr(mcp, "streamable_http_app"):
+        app = mcp.streamable_http_app(
+            streamable_http_path="/mcp",
+            stateless_http=True,
+            json_response=True,
+            host=host,
+        )
+        # Also mount legacy SSE routes (/sse and /messages/) onto the same app
+        sse_only = mcp.sse_app(host=host)
+        existing_paths = {getattr(r, "path", None) for r in app.router.routes}
+        for route in sse_only.router.routes:
+            if getattr(route, "path", None) in ("/sse", "/messages/", "/messages") and getattr(route, "path", None) not in existing_paths:
+                app.router.routes.append(route)
+    else:
+        app = mcp.sse_app(host=host)
+
     if cfg.mcp_auth_token:
         return _OptionalBearerAuthMiddleware(app, cfg.mcp_auth_token)
     return app
 
 
 def main() -> None:
-    """Entrypoint with dual-transport switch: stdio for local AI, SSE for cloud hosting."""
+    """Entrypoint with dual-transport switch: stdio for local AI, HTTP (/mcp + /sse) for cloud hosting."""
     is_cloud_deployment = bool(os.getenv("RENDER") or os.getenv("PORT") or os.getenv("RAILWAY_ENVIRONMENT"))
 
     if is_cloud_deployment:
         import uvicorn
 
         port = int(os.getenv("PORT", 8000))
-        print(f"Starting IndiMeteo Remote MCP Server on 0.0.0.0:{port} via SSE...", file=sys.stderr)
+        print(f"Starting IndiMeteo Remote MCP Server on 0.0.0.0:{port} (/mcp + /sse)...", file=sys.stderr)
         uvicorn.run(build_sse_app(host="0.0.0.0"), host="0.0.0.0", port=port)
     else:
         # Default local mode for Claude Desktop / Cursor / Antigravity

@@ -292,8 +292,31 @@ def test_http_health_refresh_and_optional_sse_auth(tmp_path, monkeypatch):
     r_ref_unauth = client.post("/refresh", headers={"X-Refresh-Secret": "wrong"})
     assert r_ref_unauth.status_code == 401
 
-    # With MCP_AUTH_TOKEN set, /health stays public while /sse requires Bearer token
+    # With MCP_AUTH_TOKEN set, /health stays public while /sse and /mcp require Bearer token
     monkeypatch.setenv("MCP_AUTH_TOKEN", "my-mcp-token")
-    auth_client = TestClient(build_sse_app(host="0.0.0.0"))
-    assert auth_client.get("/health").status_code == 200
-    assert auth_client.get("/sse").status_code == 401
+    with TestClient(build_sse_app(host="0.0.0.0")) as auth_client:
+        assert auth_client.get("/health").status_code == 200
+        assert auth_client.head("/health").status_code == 200
+        assert auth_client.get("/sse").status_code == 401
+        assert auth_client.post("/mcp", json={}).status_code == 401
+
+        # Authenticated Streamable HTTP initialize handshake works on /mcp
+        init_resp = auth_client.post(
+            "/mcp",
+            headers={
+                "Authorization": "Bearer my-mcp-token",
+                "Accept": "application/json, text/event-stream",
+            },
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "clientInfo": {"name": "pytest", "version": "1.0"},
+                },
+            },
+        )
+        assert init_resp.status_code == 200
+        assert "IndiMeteo" in init_resp.text
