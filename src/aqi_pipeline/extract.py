@@ -151,6 +151,186 @@ class AQIExtractor:
         self.logger.info(f"Loaded {len(records)} city fixture records")
         return records
 
+    def resolve_city_coordinates(self, city: str) -> Optional[Dict[str, Any]]:
+        """
+        Resolves coordinates for any Indian city.
+        Checks DEFAULT_INDIAN_CITIES first, then falls back to Open-Meteo Geocoding API.
+        """
+        clean = city.strip()
+        for known_city, meta in DEFAULT_INDIAN_CITIES.items():
+            if known_city.lower() == clean.lower():
+                return {
+                    "city": known_city,
+                    "state": meta.get("state"),
+                    "zone": meta.get("zone"),
+                    "latitude": meta["latitude"],
+                    "longitude": meta["longitude"],
+                }
+
+        params = {
+            "name": clean,
+            "count": 5,
+            "language": "en",
+            "format": "json",
+        }
+        try:
+            resp = self.session.get(
+                self.config.geocoding_api_url,
+                params=params,
+                timeout=self.config.timeout_seconds,
+            )
+            resp.raise_for_status()
+            results = resp.json().get("results") or []
+            if not results:
+                return None
+
+            # Prefer matches in India when available
+            india_matches = [r for r in results if str(r.get("country_code", "")).upper() == "IN"]
+            chosen = india_matches[0] if india_matches else results[0]
+            return {
+                "city": clean.title(),
+                "state": chosen.get("admin1"),
+                "zone": None,
+                "latitude": float(chosen["latitude"]),
+                "longitude": float(chosen["longitude"]),
+            }
+        except Exception as exc:
+            self.logger.warning(f"Geocoding failed for '{city}': {exc}")
+            return None
+
+    def fetch_city_dynamic(
+        self,
+        city: str,
+        past_days: int = 7,
+        forecast_days: int = 0,
+    ) -> List[Dict[str, Any]]:
+        """
+        Resolves coordinates and fetches hourly historical (and optional forecast)
+        air quality payloads from Open-Meteo, expanded into per-hour records compatible
+        with AQITransformer.transform_all().
+        """
+        from aqi_pipeline.transform import AQITransformer
+
+        meta = self.resolve_city_coordinates(city)
+        if not meta:
+            return []
+
+        params: Dict[str, Any] = {
+            "latitude": meta["latitude"],
+            "longitude": meta["longitude"],
+            "hourly": "pm10,pm2_5,carbon_monoxide,nitrogen_dioxide,sulphur_dioxide,ozone,us_aqi",
+            "past_days": max(0, min(int(past_days), 92)),
+            "forecast_days": max(0, min(int(forecast_days), 5)),
+            "timezone": "Asia/Kolkata",
+        }
+        if self.config.api_key:
+            params["apikey"] = self.config.api_key
+
+        resp = self.session.get(
+            self.config.api_base_url,
+            params=params,
+            timeout=self.config.timeout_seconds,
+        )
+        resp.raise_for_status()
+        payload = resp.json()
+        payload["_metadata"] = {
+            "city": meta["city"],
+            "state": meta.get("state"),
+            "zone": meta.get("zone"),
+            "extracted_at_utc": datetime.now(timezone.utc).isoformat(),
+            "source": "open-meteo-air-quality-api-hourly",
+            "execution_mode": "live",
+        }
+        return AQITransformer.expand_hourly_payload(payload)
+
+    def fetch_city_forecast_hourly(
+        self,
+        city: str,
+        hours_ahead: int = 24,
+    ) -> List[Dict[str, Any]]:
+        """
+        Fetches upcoming hourly air quality forecast rows for outdoor planning.
+        """
+        forecast_days = max(1, min(5, (int(hours_ahead) + 23) // 24 + 1))
+        rows = self.fetch_city_dynamic(city=city, past_days=0, forecast_days=forecast_days)
+        return rows
+
+    def fetch_ground_station_waqi(self, city: str) -> Optional[Dict[str, Any]]:
+        """
+        Fetches real-time ground station observation from WAQI/AQICN if WAQI_API_TOKEN is set.
+        Returns None gracefully when unconfigured or unavailable.
+        Note: WAQI iaqi values are sub-indices (US EPA scale), not raw µg/m³ concentrations.
+        """
+        token = self.config.waqi_api_token
+        if not token:
+            return None
+
+        clean = city.strip().lower().replace(" ", "-")
+        # WAQI prefers 'delhi' over 'new-delhi'
+        if clean == "new-delhi":
+            clean = "delhi"
+
+        url = f"https://api.waqi.info/feed/{clean}/"
+        try:
+            resp = self.session.get(
+                url,
+                params={"token": token},
+                timeout=self.config.timeout_seconds,
+            )
+            resp.raise_for_status()
+            body = resp.json()
+            if body.get("status") != "ok" or not isinstance(body.get("data"), dict):
+                self.logger.warning(f"WAQI returned no data for '{city}': {body.get('status')}")
+                return None
+
+            data = body["data"]
+            iaqi = data.get("iaqi") or {}
+            time_iso = (data.get("time") or {}).get("iso")
+            if time_iso:
+                try:
+                    dt = datetime.fromisoformat(time_iso)
+                    ts_utc = dt.astimezone(timezone.utc).isoformat()
+                except Exception:
+                    ts_utc = datetime.now(timezone.utc).isoformat()
+            else:
+                ts_utc = datetime.now(timezone.utc).isoformat()
+
+            def _val(key: str) -> Optional[float]:
+                entry = iaqi.get(key)
+                if isinstance(entry, dict) and entry.get("v") is not None:
+                    try:
+                        return float(entry["v"])
+                    except (ValueError, TypeError):
+                        return None
+                return None
+
+            aqi_raw = data.get("aqi")
+            try:
+                provider_aqi = float(aqi_raw) if aqi_raw not in (None, "-", "") else None
+            except (ValueError, TypeError):
+                provider_aqi = None
+
+            city_info = data.get("city") or {}
+            return {
+                "city": city.strip().title(),
+                "source_name": "waqi_ground_station",
+                "station_name": city_info.get("name"),
+                "timestamp_utc": ts_utc,
+                # Stored as sub-index values from WAQI's iaqi payload (labeled clearly in responses)
+                "pm2_5": _val("pm25"),
+                "pm10": _val("pm10"),
+                "carbon_monoxide": _val("co"),
+                "nitrogen_dioxide": _val("no2"),
+                "sulphur_dioxide": _val("so2"),
+                "ozone": _val("o3"),
+                "provider_aqi": provider_aqi,
+                "raw_url": city_info.get("url"),
+                "fetched_at_utc": datetime.now(timezone.utc).isoformat(),
+            }
+        except Exception as exc:
+            self.logger.warning(f"WAQI ground fetch failed for '{city}': {exc}")
+            return None
+
     def extract_all(self, cities: Optional[Dict[str, Dict[str, Any]]] = None) -> List[Dict[str, Any]]:
         """
         Extract observations for all configured cities according to execution mode.

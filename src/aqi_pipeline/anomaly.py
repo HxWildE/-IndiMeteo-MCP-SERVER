@@ -48,6 +48,31 @@ class AQIAnomalyDetector:
         self.scaler = StandardScaler()
         self.is_fitted = False
 
+    def detect_flatline_sensors(
+        self, df: pd.DataFrame, min_consecutive: int = 6
+    ) -> Dict[str, Any]:
+        """
+        Detects frozen/stuck optical sensors per city where the most recent
+        `min_consecutive` non-null PM2.5 readings are identical.
+        """
+        flagged: Dict[str, Any] = {}
+        if df.empty or "city" not in df.columns or "pm2_5" not in df.columns:
+            return flagged
+
+        sort_col = "timestamp_utc" if "timestamp_utc" in df.columns else None
+        for city, group in df.groupby("city"):
+            g = group.sort_values(sort_col) if sort_col else group
+            series = g["pm2_5"].dropna()
+            if len(series) < min_consecutive:
+                continue
+            tail = series.iloc[-min_consecutive:]
+            if tail.nunique() == 1:
+                flagged[str(city)] = {
+                    "stuck_value_pm2_5": float(tail.iloc[-1]),
+                    "consecutive_identical_readings": min_consecutive,
+                }
+        return flagged
+
     def detect_anomalies(self, df: pd.DataFrame) -> pd.DataFrame:
         """
         Runs unsupervised anomaly detection on an observation DataFrame.

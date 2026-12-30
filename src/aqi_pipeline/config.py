@@ -13,11 +13,12 @@ from pathlib import Path
 from typing import Dict, Any
 from dotenv import load_dotenv
 
-# Load .env file if present
-load_dotenv()
-
 # Base project directory
 BASE_DIR = Path(__file__).resolve().parent.parent.parent
+
+# Load .env / .env.local if present (explicit shell env vars take precedence)
+load_dotenv(BASE_DIR / ".env", override=False)
+load_dotenv(BASE_DIR / ".env.local", override=False)
 
 # Default target cities across diverse Indian geographic zones
 DEFAULT_INDIAN_CITIES: Dict[str, Dict[str, Any]] = {
@@ -126,6 +127,23 @@ class PipelineConfig:
     )
     execution_mode: str = field(
         default_factory=lambda: os.getenv("AQI_EXECUTION_MODE", "live").lower()
+    )
+    database_url: str | None = field(
+        default_factory=lambda: os.getenv("DATABASE_URL") or None
+    )
+    geocoding_api_url: str = field(
+        default_factory=lambda: os.getenv(
+            "AQI_GEOCODING_API_URL", "https://geocoding-api.open-meteo.com/v1/search"
+        )
+    )
+    waqi_api_token: str | None = field(
+        default_factory=lambda: os.getenv("WAQI_API_TOKEN") or None
+    )
+    mcp_auth_token: str | None = field(
+        default_factory=lambda: os.getenv("MCP_AUTH_TOKEN") or None
+    )
+    refresh_secret: str | None = field(
+        default_factory=lambda: os.getenv("REFRESH_SECRET") or None
     )
     cities: Dict[str, Dict[str, Any]] = field(
         default_factory=lambda: DEFAULT_INDIAN_CITIES.copy()

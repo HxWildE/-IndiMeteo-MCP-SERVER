@@ -31,7 +31,8 @@ def setup_logger(
 
     logger.propagate = False
     if not logger.handlers:
-        handler = logging.StreamHandler(sys.stdout)
+        # Write logs to stderr so MCP stdio JSON-RPC frames on stdout are never corrupted.
+        handler = logging.StreamHandler(sys.stderr)
         handler.setLevel(getattr(logging, level.upper(), logging.INFO))
         fmt = "[%(asctime)s] [%(levelname)s] [run:%(run_id)s] %(name)s: %(message)s"
         formatter = PipelineFormatter(fmt, datefmt="%Y-%m-%d %H:%M:%S")

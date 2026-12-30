@@ -36,3 +36,6 @@ Thumbs.db
 
 # Private Documentation / Context / User Setup Guide
 private_docs/
+.neon
+node_modules/
+.env.local

@@ -38,11 +38,19 @@ def temp_db_path(tmp_path):
     return tmp_path / "test_aqi.db"
 
 
+@pytest.fixture(autouse=True)
+def _isolate_tests_from_cloud_db(monkeypatch):
+    """Prevents offline tests from accidentally reading/writing production Neon DATABASE_URL."""
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.delenv("DATABASE_URL_UNPOOLED", raising=False)
+
+
 @pytest.fixture
 def test_config(temp_db_path):
     """Provides a pipeline config pointed to temporary database and fast backoff."""
     return get_config(
         db_path=temp_db_path,
+        database_url="",
         fixture_path=FIXTURES_DIR / "batch_cities_response.json",
         timeout_seconds=2.0,
         max_retries=2,

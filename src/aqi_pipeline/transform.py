@@ -28,6 +28,138 @@ from aqi_pipeline.logging_config import setup_logger
 IST_TZ = timezone(timedelta(hours=5, minutes=30))
 
 
+# Official Indian CPCB National AQI (NAQI) linear sub-index breakpoints.
+# Units: PM2.5, PM10, NO2, SO2, O3 in µg/m³; CO in mg/m³ (divide Open-Meteo µg/m³ by 1000).
+# Format: (conc_low, conc_high, index_low, index_high)
+CPCB_BREAKPOINTS: Dict[str, List[Tuple[float, float, int, int]]] = {
+    "pm2_5": [
+        (0.0, 30.0, 0, 50),
+        (30.0, 60.0, 51, 100),
+        (60.0, 90.0, 101, 200),
+        (90.0, 120.0, 201, 300),
+        (120.0, 250.0, 301, 400),
+        (250.0, 380.0, 401, 500),
+    ],
+    "pm10": [
+        (0.0, 50.0, 0, 50),
+        (50.0, 100.0, 51, 100),
+        (100.0, 250.0, 101, 200),
+        (250.0, 350.0, 201, 300),
+        (350.0, 430.0, 301, 400),
+        (430.0, 510.0, 401, 500),
+    ],
+    "nitrogen_dioxide": [
+        (0.0, 40.0, 0, 50),
+        (40.0, 80.0, 51, 100),
+        (80.0, 180.0, 101, 200),
+        (180.0, 280.0, 201, 300),
+        (280.0, 400.0, 301, 400),
+        (400.0, 520.0, 401, 500),
+    ],
+    "sulphur_dioxide": [
+        (0.0, 40.0, 0, 50),
+        (40.0, 80.0, 51, 100),
+        (80.0, 380.0, 101, 200),
+        (380.0, 800.0, 201, 300),
+        (800.0, 1600.0, 301, 400),
+        (1600.0, 2400.0, 401, 500),
+    ],
+    "carbon_monoxide_mg": [
+        (0.0, 1.0, 0, 50),
+        (1.0, 2.0, 51, 100),
+        (2.0, 10.0, 101, 200),
+        (10.0, 17.0, 201, 300),
+        (17.0, 34.0, 301, 400),
+        (34.0, 51.0, 401, 500),
+    ],
+    "ozone": [
+        (0.0, 50.0, 0, 50),
+        (50.0, 100.0, 51, 100),
+        (100.0, 168.0, 101, 200),
+        (168.0, 208.0, 201, 300),
+        (208.0, 748.0, 301, 400),
+        (748.0, 1000.0, 401, 500),
+    ],
+}
+
+
+def get_cpcb_category(naqi: Optional[float]) -> str:
+    """Official Indian CPCB National AQI advisory category."""
+    if naqi is None:
+        return "Unavailable"
+    if naqi <= 50:
+        return "Good"
+    if naqi <= 100:
+        return "Satisfactory"
+    if naqi <= 200:
+        return "Moderate"
+    if naqi <= 300:
+        return "Poor"
+    if naqi <= 400:
+        return "Very Poor"
+    return "Severe"
+
+
+def _sub_index(pollutant: str, concentration: float) -> Optional[int]:
+    """Computes linear CPCB sub-index for a single pollutant concentration."""
+    table = CPCB_BREAKPOINTS.get(pollutant)
+    if not table or concentration < 0:
+        return None
+    for c_lo, c_hi, i_lo, i_hi in table:
+        if concentration <= c_hi:
+            val = ((i_hi - i_lo) / (c_hi - c_lo)) * (concentration - c_lo) + i_lo
+            return max(0, min(500, round(val)))
+    return 500
+
+
+def calculate_cpcb_naqi(
+    *,
+    pm2_5: Optional[float] = None,
+    pm10: Optional[float] = None,
+    nitrogen_dioxide: Optional[float] = None,
+    sulphur_dioxide: Optional[float] = None,
+    carbon_monoxide: Optional[float] = None,
+    ozone: Optional[float] = None,
+) -> Dict[str, Any]:
+    """
+    Computes estimated Indian CPCB National AQI (NAQI) from pollutant concentrations.
+    Note: Open-Meteo supplies CO in µg/m³; converted to mg/m³ for CPCB breakpoints.
+    """
+    inputs: Dict[str, Optional[float]] = {
+        "pm2_5": pm2_5,
+        "pm10": pm10,
+        "nitrogen_dioxide": nitrogen_dioxide,
+        "sulphur_dioxide": sulphur_dioxide,
+        "carbon_monoxide_mg": (carbon_monoxide / 1000.0) if carbon_monoxide is not None else None,
+        "ozone": ozone,
+    }
+    sub_indices: Dict[str, int] = {}
+    for key, val in inputs.items():
+        if val is None:
+            continue
+        idx = _sub_index(key, float(val))
+        if idx is not None:
+            out_name = "carbon_monoxide" if key == "carbon_monoxide_mg" else key
+            sub_indices[out_name] = idx
+
+    if not sub_indices:
+        return {
+            "cpcb_naqi": None,
+            "cpcb_category": "Unavailable",
+            "dominant_pollutant": None,
+            "sub_indices": {},
+        }
+
+    dominant = max(sub_indices, key=lambda k: sub_indices[k])
+    naqi = sub_indices[dominant]
+    return {
+        "cpcb_naqi": naqi,
+        "cpcb_category": get_cpcb_category(naqi),
+        "dominant_pollutant": dominant,
+        "sub_indices": sub_indices,
+    }
+
+
 @dataclass
 class ObservationRecord:
     """Clean, validated observation ready for analytical storage."""
@@ -153,6 +285,50 @@ class AQITransformer:
             return "Very Unhealthy"
         return "Hazardous"
 
+    @staticmethod
+    def expand_hourly_payload(raw_payload: Dict[str, Any]) -> List[Dict[str, Any]]:
+        """
+        Expands an Open-Meteo `hourly` array response into a list of single-observation
+        payload dicts shaped identically to `current` payloads so transform_all() can
+        validate and quarantine every hour uniformly.
+        """
+        hourly = raw_payload.get("hourly")
+        if not isinstance(hourly, dict):
+            return []
+
+        times = hourly.get("time") or []
+        if not times:
+            return []
+
+        fields = [
+            "pm2_5",
+            "pm10",
+            "carbon_monoxide",
+            "nitrogen_dioxide",
+            "sulphur_dioxide",
+            "ozone",
+            "us_aqi",
+        ]
+        meta = raw_payload.get("_metadata") or {}
+        lat = raw_payload.get("latitude", 0.0)
+        lon = raw_payload.get("longitude", 0.0)
+
+        expanded: List[Dict[str, Any]] = []
+        for idx, ts in enumerate(times):
+            current: Dict[str, Any] = {"time": ts}
+            for f in fields:
+                arr = hourly.get(f)
+                current[f] = arr[idx] if isinstance(arr, list) and idx < len(arr) else None
+            expanded.append(
+                {
+                    "latitude": lat,
+                    "longitude": lon,
+                    "current": current,
+                    "_metadata": dict(meta),
+                }
+            )
+        return expanded
+
     def _quarantine(self, city: str, ts: Optional[str], reason: str, payload: Any) -> QuarantineRecord:
         """Helper to construct standardized QuarantineRecord."""
         return QuarantineRecord(
@@ -189,6 +365,8 @@ class AQITransformer:
         city_meta = DEFAULT_INDIAN_CITIES.get(city, {})
         lat = float(raw_payload.get("latitude", city_meta.get("latitude", 0.0)))
         lon = float(raw_payload.get("longitude", city_meta.get("longitude", 0.0)))
+        state = metadata.get("state") or city_meta.get("state")
+        zone = metadata.get("zone") or city_meta.get("zone")
 
         # 3. Validate Pollutant Values (Strict validation without zero-imputation)
         pollutant_fields = ["pm2_5", "pm10", "carbon_monoxide", "nitrogen_dioxide", "sulphur_dioxide", "ozone", "us_aqi"]
@@ -209,8 +387,8 @@ class AQITransformer:
 
         record = ObservationRecord(
             city=city,
-            state=city_meta.get("state"),
-            zone=city_meta.get("zone"),
+            state=state,
+            zone=zone,
             latitude=lat,
             longitude=lon,
             timestamp_local=time_local,
